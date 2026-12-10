@@ -634,8 +634,88 @@ pub fn candidats_familysearch(liste: &[PersonneFs]) -> Vec<Candidat> {
 /// Recherche guidée : pages de recherche ouvertes dans le navigateur, préremplies avec
 /// la personne dont on cherche les parents. Ces sites interdisent la collecte
 /// automatique ; l'acte trouvé se relève ensuite à la main.
+/// Les 101 départements français (métropole et outre-mer) : code, nom.
+/// Sert à reconnaître le département d'une personne d'après son lieu GEDCOM.
+const DEPARTEMENTS: &[(&str, &str)] = &[
+    ("01", "Ain"), ("02", "Aisne"), ("03", "Allier"), ("04", "Alpes-de-Haute-Provence"),
+    ("05", "Hautes-Alpes"), ("06", "Alpes-Maritimes"), ("07", "Ardèche"), ("08", "Ardennes"),
+    ("09", "Ariège"), ("10", "Aube"), ("11", "Aude"), ("12", "Aveyron"),
+    ("13", "Bouches-du-Rhône"), ("14", "Calvados"), ("15", "Cantal"), ("16", "Charente"),
+    ("17", "Charente-Maritime"), ("18", "Cher"), ("19", "Corrèze"), ("2A", "Corse-du-Sud"),
+    ("2B", "Haute-Corse"), ("21", "Côte-d'Or"), ("22", "Côtes-d'Armor"), ("23", "Creuse"),
+    ("24", "Dordogne"), ("25", "Doubs"), ("26", "Drôme"), ("27", "Eure"),
+    ("28", "Eure-et-Loir"), ("29", "Finistère"), ("30", "Gard"), ("31", "Haute-Garonne"),
+    ("32", "Gers"), ("33", "Gironde"), ("34", "Hérault"), ("35", "Ille-et-Vilaine"),
+    ("36", "Indre"), ("37", "Indre-et-Loire"), ("38", "Isère"), ("39", "Jura"),
+    ("40", "Landes"), ("41", "Loir-et-Cher"), ("42", "Loire"), ("43", "Haute-Loire"),
+    ("44", "Loire-Atlantique"), ("45", "Loiret"), ("46", "Lot"), ("47", "Lot-et-Garonne"),
+    ("48", "Lozère"), ("49", "Maine-et-Loire"), ("50", "Manche"), ("51", "Marne"),
+    ("52", "Haute-Marne"), ("53", "Mayenne"), ("54", "Meurthe-et-Moselle"), ("55", "Meuse"),
+    ("56", "Morbihan"), ("57", "Moselle"), ("58", "Nièvre"), ("59", "Nord"),
+    ("60", "Oise"), ("61", "Orne"), ("62", "Pas-de-Calais"), ("63", "Puy-de-Dôme"),
+    ("64", "Pyrénées-Atlantiques"), ("65", "Hautes-Pyrénées"), ("66", "Pyrénées-Orientales"),
+    ("67", "Bas-Rhin"), ("68", "Haut-Rhin"), ("69", "Rhône"), ("70", "Haute-Saône"),
+    ("71", "Saône-et-Loire"), ("72", "Sarthe"), ("73", "Savoie"), ("74", "Haute-Savoie"),
+    ("75", "Paris"), ("76", "Seine-Maritime"), ("77", "Seine-et-Marne"), ("78", "Yvelines"),
+    ("79", "Deux-Sèvres"), ("80", "Somme"), ("81", "Tarn"), ("82", "Tarn-et-Garonne"),
+    ("83", "Var"), ("84", "Vaucluse"), ("85", "Vendée"), ("86", "Vienne"),
+    ("87", "Haute-Vienne"), ("88", "Vosges"), ("89", "Yonne"), ("90", "Territoire de Belfort"),
+    ("91", "Essonne"), ("92", "Hauts-de-Seine"), ("93", "Seine-Saint-Denis"), ("94", "Val-de-Marne"),
+    ("95", "Val-d'Oise"), ("971", "Guadeloupe"), ("972", "Martinique"), ("973", "Guyane"),
+    ("974", "La Réunion"), ("976", "Mayotte"),
+];
+
+/// Portails d'archives départementales en ligne VÉRIFIÉS (code → URL de base).
+/// Mode guidé : on ouvre le portail, la recherche se fait sur place.
+/// Les départements absents d'ici basculent automatiquement sur FranceArchives.
+/// Liste de départ reprise de GENFAMILLE 9.8 ; à compléter au fil des vérifications.
+const PORTAILS_AD: &[(&str, &str)] = &[
+    ("02", "https://archives.aisne.fr"),
+    ("16", "https://lasource.archives.lacharente.fr"),
+    ("59", "https://archivesdepartementales.lenord.fr"),
+    ("60", "https://archives.oise.fr"),
+    ("62", "https://www.archivespasdecalais.fr"),
+    ("80", "https://archives.somme.fr"),
+];
+
+/// Département d'une personne, lu dans son lieu de naissance ou de décès
+/// (« Angoulême, Charente, Nouvelle-Aquitaine, France » → ("16", "Charente")).
+/// La comparaison passe par `normaliser`, donc « Charente » et « Charente-Maritime »
+/// ne se confondent pas.
+fn departement(p: &Personne) -> Option<(&'static str, &'static str)> {
+    for lieu in [&p.lieu_naissance, &p.lieu_deces] {
+        for champ in lieu.split(',') {
+            let c = normaliser(champ);
+            if c.is_empty() {
+                continue;
+            }
+            if let Some(&(code, nom)) = DEPARTEMENTS.iter().find(|(_, nom)| normaliser(nom) == c) {
+                return Some((code, nom));
+            }
+        }
+    }
+    None
+}
+
+/// Lien vers les archives du département de la personne : portail direct s'il est
+/// connu, sinon une recherche FranceArchives ciblée sur ce département.
+fn lien_archives_departement(p: &Personne) -> Option<(String, String)> {
+    let (code, nom) = departement(p)?;
+    if let Some(&(_, url)) = PORTAILS_AD.iter().find(|(c, _)| *c == code) {
+        Some((format!("Archives {nom} ({code}) — registres en ligne"), url.to_string()))
+    } else {
+        Some((
+            format!("FranceArchives — {nom} ({code})"),
+            format!("https://francearchives.gouv.fr/fr/search?q={}", encoder(&format!("{nom} état civil"))),
+        ))
+    }
+}
+
+/// Liens de recherche pour une personne : sites généralistes (généalogie occidentale),
+/// archives du département, et Afrique / anciennes colonies (ANOM).
 pub fn liens(p: &Personne) -> Vec<(String, String)> {
     let (prenoms, nom) = (p.prenoms_affiches(), p.nom_famille());
+
     let mut fs = format!(
         "https://www.familysearch.org/search/record/results?q.givenName={}&q.surname={}",
         encoder(&prenoms), encoder(&nom)
@@ -647,15 +727,47 @@ pub fn liens(p: &Personne) -> Vec<(String, String)> {
     if !lieu.is_empty() {
         fs.push_str(&format!("&q.birthLikePlace={}", encoder(&lieu)));
     }
+
     let mut r = vec![
         ("FamilySearch — actes indexés (naissance, mariage)".to_string(), fs),
         (
             "Geneanet — relevés et arbres publiés".to_string(),
             format!("https://www.geneanet.org/fonds/individus/?go=1&nom={}&prenom={}", encoder(&nom), encoder(&prenoms)),
         ),
+        (
+            "Filae — état civil et archives indexés".to_string(),
+            format!("https://www.filae.com/search/?lastname={}&firstname={}", encoder(&nom), encoder(&prenoms)),
+        ),
+        (
+            "MyHeritage — arbres et collections".to_string(),
+            format!("https://www.myheritage.fr/names/{}_{}", encoder(&prenoms), encoder(&nom)),
+        ),
     ];
-    let q = if lieu.is_empty() { "état civil registres paroissiaux".to_string() } else { format!("état civil {lieu}") };
-    r.push(("FranceArchives — archives départementales et communales".to_string(), format!("https://francearchives.gouv.fr/fr/search?q={}", encoder(&q))));
+
+    // Archives du département de la personne (portail direct ou FranceArchives ciblé) ;
+    // à défaut de département reconnu, recherche FranceArchives générale.
+    match lien_archives_departement(p) {
+        Some(ad) => r.push(ad),
+        None => {
+            let q = if lieu.is_empty() {
+                "état civil registres paroissiaux".to_string()
+            } else {
+                format!("état civil {lieu}")
+            };
+            r.push((
+                "FranceArchives — archives départementales et communales".to_string(),
+                format!("https://francearchives.gouv.fr/fr/search?q={}", encoder(&q)),
+            ));
+        }
+    }
+
+    // Afrique et anciennes colonies : état civil des colonies (Afrique de l'Ouest et
+    // centrale, outre-mer) conservé par les Archives nationales d'outre-mer.
+    r.push((
+        "ANOM — état civil des anciennes colonies (Afrique, outre-mer)".to_string(),
+        "https://archives-nationales-outre-mer.culture.gouv.fr/".to_string(),
+    ));
+
     r
 }
 
