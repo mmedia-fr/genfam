@@ -631,9 +631,135 @@ pub fn candidats_familysearch(liste: &[PersonneFs]) -> Vec<Candidat> {
         .collect()
 }
 
+/// Les 101 départements français (métropole et outre-mer) : code, nom.
+/// Sert à reconnaître le département d'une personne d'après son lieu GEDCOM.
+const DEPARTEMENTS: &[(&str, &str)] = &[
+    ("01", "Ain"), ("02", "Aisne"), ("03", "Allier"), ("04", "Alpes-de-Haute-Provence"),
+    ("05", "Hautes-Alpes"), ("06", "Alpes-Maritimes"), ("07", "Ardèche"), ("08", "Ardennes"),
+    ("09", "Ariège"), ("10", "Aube"), ("11", "Aude"), ("12", "Aveyron"),
+    ("13", "Bouches-du-Rhône"), ("14", "Calvados"), ("15", "Cantal"), ("16", "Charente"),
+    ("17", "Charente-Maritime"), ("18", "Cher"), ("19", "Corrèze"), ("2A", "Corse-du-Sud"),
+    ("2B", "Haute-Corse"), ("21", "Côte-d'Or"), ("22", "Côtes-d'Armor"), ("23", "Creuse"),
+    ("24", "Dordogne"), ("25", "Doubs"), ("26", "Drôme"), ("27", "Eure"),
+    ("28", "Eure-et-Loir"), ("29", "Finistère"), ("30", "Gard"), ("31", "Haute-Garonne"),
+    ("32", "Gers"), ("33", "Gironde"), ("34", "Hérault"), ("35", "Ille-et-Vilaine"),
+    ("36", "Indre"), ("37", "Indre-et-Loire"), ("38", "Isère"), ("39", "Jura"),
+    ("40", "Landes"), ("41", "Loir-et-Cher"), ("42", "Loire"), ("43", "Haute-Loire"),
+    ("44", "Loire-Atlantique"), ("45", "Loiret"), ("46", "Lot"), ("47", "Lot-et-Garonne"),
+    ("48", "Lozère"), ("49", "Maine-et-Loire"), ("50", "Manche"), ("51", "Marne"),
+    ("52", "Haute-Marne"), ("53", "Mayenne"), ("54", "Meurthe-et-Moselle"), ("55", "Meuse"),
+    ("56", "Morbihan"), ("57", "Moselle"), ("58", "Nièvre"), ("59", "Nord"),
+    ("60", "Oise"), ("61", "Orne"), ("62", "Pas-de-Calais"), ("63", "Puy-de-Dôme"),
+    ("64", "Pyrénées-Atlantiques"), ("65", "Hautes-Pyrénées"), ("66", "Pyrénées-Orientales"),
+    ("67", "Bas-Rhin"), ("68", "Haut-Rhin"), ("69", "Rhône"), ("70", "Haute-Saône"),
+    ("71", "Saône-et-Loire"), ("72", "Sarthe"), ("73", "Savoie"), ("74", "Haute-Savoie"),
+    ("75", "Paris"), ("76", "Seine-Maritime"), ("77", "Seine-et-Marne"), ("78", "Yvelines"),
+    ("79", "Deux-Sèvres"), ("80", "Somme"), ("81", "Tarn"), ("82", "Tarn-et-Garonne"),
+    ("83", "Var"), ("84", "Vaucluse"), ("85", "Vendée"), ("86", "Vienne"),
+    ("87", "Haute-Vienne"), ("88", "Vosges"), ("89", "Yonne"), ("90", "Territoire de Belfort"),
+    ("91", "Essonne"), ("92", "Hauts-de-Seine"), ("93", "Seine-Saint-Denis"), ("94", "Val-de-Marne"),
+    ("95", "Val-d'Oise"), ("971", "Guadeloupe"), ("972", "Martinique"), ("973", "Guyane"),
+    ("974", "La Réunion"), ("976", "Mayotte"),
+];
+
+/// Régions françaises, actuelles et d'avant 2016 : un lieu GEDCOM peut s'arrêter à la
+/// région sans nommer le pays (« Angers, Maine-et-Loire, Pays de la Loire »).
+const REGIONS: &[&str] = &[
+    "Auvergne-Rhône-Alpes", "Bourgogne-Franche-Comté", "Bretagne", "Centre-Val de Loire",
+    "Corse", "Grand Est", "Hauts-de-France", "Île-de-France", "Normandie",
+    "Nouvelle-Aquitaine", "Occitanie", "Pays de la Loire", "Provence-Alpes-Côte d'Azur",
+    "Alsace", "Aquitaine", "Auvergne", "Basse-Normandie", "Bourgogne", "Centre",
+    "Champagne-Ardenne", "Franche-Comté", "Haute-Normandie", "Languedoc-Roussillon",
+    "Limousin", "Lorraine", "Midi-Pyrénées", "Nord-Pas-de-Calais", "Picardie",
+    "Poitou-Charentes", "Rhône-Alpes",
+];
+
+/// Portails d'archives départementales en ligne VÉRIFIÉS (code → URL de base).
+/// Mode guidé : on ouvre le portail, la recherche se fait sur place.
+/// Les départements absents d'ici basculent automatiquement sur FranceArchives.
+/// Liste de départ reprise de GENFAMILLE 9.8 ; à compléter au fil des vérifications.
+const PORTAILS_AD: &[(&str, &str)] = &[
+    ("02", "https://archives.aisne.fr"),
+    ("16", "https://lasource.archives.lacharente.fr"),
+    ("59", "https://archivesdepartementales.lenord.fr"),
+    ("60", "https://archives.oise.fr"),
+    ("62", "https://www.archivespasdecalais.fr"),
+    ("80", "https://archives.somme.fr"),
+];
+
+/// Département dont le nom est exactement ce champ de lieu. La comparaison passe par
+/// `normaliser`, donc « Charente » et « Charente-Maritime » ne se confondent pas.
+fn departement_nomme(champ: &str) -> Option<(&'static str, &'static str)> {
+    let c = normaliser(champ);
+    if c.is_empty() {
+        return None;
+    }
+    DEPARTEMENTS.iter().find(|(_, nom)| normaliser(nom) == c).map(|&(code, nom)| (code, nom))
+}
+
+/// Vrai si le lieu se termine par un pays autre que la France : son dernier champ n'est
+/// ni « France », ni un département, ni une région française (« Vienne, Autriche »).
+/// Un lieu d'un seul champ ne dit rien du pays.
+fn hors_de_france(lieu: &str) -> bool {
+    let champs: Vec<&str> = lieu.split(',').map(str::trim).collect();
+    if champs.len() < 2 {
+        return false;
+    }
+    let Some(pays) = champs[1..].iter().rev().find(|c| !c.is_empty()) else { return false };
+    let n = normaliser(pays);
+    !(n == "FRANCE" || departement_nomme(pays).is_some() || REGIONS.iter().any(|r| normaliser(r) == n))
+}
+
+/// Département d'un lieu GEDCOM (« Commune, Département, Région, Pays »). Le premier
+/// champ est la commune : il n'est lu que s'il est seul, car bien des communes portent
+/// le nom d'un département (Vienne, Paris, Nord…). Les autres champs sont lus de droite
+/// à gauche, et seulement si le pays est la France ou n'est pas indiqué.
+fn departement_du_lieu(lieu: &str) -> Option<(&'static str, &'static str)> {
+    let champs: Vec<&str> = lieu.split(',').map(str::trim).collect();
+    if champs.len() == 1 {
+        return departement_nomme(champs[0]);
+    }
+    if hors_de_france(lieu) {
+        return None;
+    }
+    champs[1..].iter().rev().find_map(|c| departement_nomme(c))
+}
+
+/// Département d'une personne, lu dans son lieu de naissance, à défaut de décès
+/// (« Angoulême, Charente, Nouvelle-Aquitaine, France » → ("16", "Charente")).
+fn departement(p: &Personne) -> Option<(&'static str, &'static str)> {
+    departement_du_lieu(&p.lieu_naissance).or_else(|| departement_du_lieu(&p.lieu_deces))
+}
+
+/// Lien vers les archives du département de la personne : portail direct s'il est
+/// connu, sinon une recherche FranceArchives ciblée sur ce département.
+fn lien_archives_departement(p: &Personne) -> Option<(String, String)> {
+    let (code, nom) = departement(p)?;
+    if let Some(&(_, url)) = PORTAILS_AD.iter().find(|(c, _)| *c == code) {
+        Some((format!("Archives {nom} ({code}) — registres en ligne"), url.to_string()))
+    } else {
+        Some((
+            format!("FranceArchives — {nom} ({code})"),
+            format!("https://francearchives.gouv.fr/fr/search?q={}", encoder(&format!("{nom} état civil"))),
+        ))
+    }
+}
+
+/// Vrai si les Archives nationales d'outre-mer peuvent conserver l'état civil de la
+/// personne : lieu de naissance ou de décès hors de France (anciennes colonies
+/// d'Afrique, d'Asie…), ou dans un département d'outre-mer.
+fn concerne_anom(p: &Personne) -> bool {
+    [&p.lieu_naissance, &p.lieu_deces].iter().any(|l| hors_de_france(l))
+        || [&p.lieu_naissance, &p.lieu_deces]
+            .iter()
+            .any(|l| departement_du_lieu(l).is_some_and(|(code, _)| code.starts_with("97")))
+}
+
 /// Recherche guidée : pages de recherche ouvertes dans le navigateur, préremplies avec
 /// la personne dont on cherche les parents. Ces sites interdisent la collecte
-/// automatique ; l'acte trouvé se relève ensuite à la main.
+/// automatique ; l'acte trouvé se relève ensuite à la main. Aux sites généralistes
+/// s'ajoutent les archives du département de la personne et, si son lieu l'appelle,
+/// les Archives nationales d'outre-mer.
 pub fn liens(p: &Personne) -> Vec<(String, String)> {
     let (prenoms, nom) = (p.prenoms_affiches(), p.nom_famille());
     let mut fs = format!(
@@ -653,9 +779,30 @@ pub fn liens(p: &Personne) -> Vec<(String, String)> {
             "Geneanet — relevés et arbres publiés".to_string(),
             format!("https://www.geneanet.org/fonds/individus/?go=1&nom={}&prenom={}", encoder(&nom), encoder(&prenoms)),
         ),
+        (
+            "Filae — état civil et archives indexés".to_string(),
+            format!("https://www.filae.com/search/?ln={}&fn={}", encoder(&nom), encoder(&prenoms)),
+        ),
+        (
+            "MyHeritage — arbres et collections".to_string(),
+            format!("https://www.myheritage.fr/names/{}_{}", encoder(&prenoms), encoder(&nom)),
+        ),
     ];
-    let q = if lieu.is_empty() { "état civil registres paroissiaux".to_string() } else { format!("état civil {lieu}") };
-    r.push(("FranceArchives — archives départementales et communales".to_string(), format!("https://francearchives.gouv.fr/fr/search?q={}", encoder(&q))));
+    // Archives du département (portail direct ou FranceArchives ciblé) ; à défaut de
+    // département reconnu, recherche FranceArchives générale.
+    match lien_archives_departement(p) {
+        Some(ad) => r.push(ad),
+        None => {
+            let q = if lieu.is_empty() { "état civil registres paroissiaux".to_string() } else { format!("état civil {lieu}") };
+            r.push(("FranceArchives — archives départementales et communales".to_string(), format!("https://francearchives.gouv.fr/fr/search?q={}", encoder(&q))));
+        }
+    }
+    if concerne_anom(p) {
+        r.push((
+            "ANOM — état civil des anciennes colonies (Afrique, outre-mer)".to_string(),
+            "https://archives-nationales-outre-mer.culture.gouv.fr/".to_string(),
+        ));
+    }
     r
 }
 
@@ -853,10 +1000,96 @@ mod tests {
         assert!(c[0].sources[0].url.ends_with("/BBBB-222"));
         let a = analyser(EXEMPLE);
         let l = liens(a.personne("@I1@").unwrap());
-        assert_eq!(l.len(), 3);
+        // « Agen » seul : ni département reconnu ni pays, donc recherche FranceArchives
+        // générale et pas d'ANOM.
+        let titres: Vec<&str> = l.iter().map(|(t, _)| t.split(' ').next().unwrap()).collect();
+        assert_eq!(titres, vec!["FamilySearch", "Geneanet", "Filae", "MyHeritage", "FranceArchives"]);
         assert!(l[0].1.contains("q.givenName=Paul&q.surname=MARTIN&q.birthLikeDate.from=1949&q.birthLikeDate.to=1951&q.birthLikePlace=Agen"));
         assert!(l[1].1.contains("nom=MARTIN&prenom=Paul"));
+        assert!(l[2].1.ends_with("/search/?ln=MARTIN&fn=Paul"));
+        assert!(l[4].1.starts_with("https://francearchives.gouv.fr/fr/search?q=") && l[4].1.ends_with("Agen"));
         assert_eq!(prioritaire(a.personne("@I1@").unwrap()), Some(false));
+    }
+
+    fn ne_a(lieu: &str) -> Personne {
+        Personne { prenoms: "Jean".into(), nom: "Dupont".into(), lieu_naissance: lieu.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn table_des_departements() {
+        assert_eq!(DEPARTEMENTS.len(), 101);
+        let mut codes: Vec<&str> = DEPARTEMENTS.iter().map(|(c, _)| *c).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), 101);
+    }
+
+    #[test]
+    fn departement_lieu_complet() {
+        assert_eq!(departement(&ne_a("Angoulême, Charente, Nouvelle-Aquitaine, France")), Some(("16", "Charente")));
+        assert_eq!(departement(&ne_a("Angers, Maine-et-Loire, Pays de la Loire")), Some(("49", "Maine-et-Loire")));
+        assert_eq!(departement(&ne_a("Pontoise, Val-d'Oise, France")), Some(("95", "Val-d'Oise")));
+        assert_eq!(departement(&ne_a("Pointe-à-Pitre, Guadeloupe, France")), Some(("971", "Guadeloupe")));
+        // Commune non renseignée, juridiction GEDCOM vide.
+        assert_eq!(departement(&ne_a(", Somme, France")), Some(("80", "Somme")));
+    }
+
+    #[test]
+    fn departement_seul() {
+        assert_eq!(departement(&ne_a("Charente")), Some(("16", "Charente")));
+        assert_eq!(departement(&ne_a("Agen")), None);
+    }
+
+    #[test]
+    fn charente_et_charente_maritime() {
+        assert_eq!(departement(&ne_a("Gémozac, Charente-Maritime, France")), Some(("17", "Charente-Maritime")));
+        assert_eq!(departement(&ne_a("Cognac, Charente, France")), Some(("16", "Charente")));
+    }
+
+    #[test]
+    fn commune_au_nom_de_departement() {
+        assert_eq!(departement(&ne_a("Vienne, Isère, Auvergne-Rhône-Alpes, France")), Some(("38", "Isère")));
+        assert_eq!(departement(&ne_a("Paris, Paris, Île-de-France, France")), Some(("75", "Paris")));
+        assert_eq!(departement(&ne_a("Nord, Deux-Sèvres, France")), Some(("79", "Deux-Sèvres")));
+        assert_eq!(departement(&ne_a("Var, Charente, France")), Some(("16", "Charente")));
+    }
+
+    #[test]
+    fn lieu_a_l_etranger() {
+        assert_eq!(departement(&ne_a("Vienne, Autriche")), None);
+        assert_eq!(departement(&ne_a("Bruxelles, Brabant, Belgique")), None);
+        assert_eq!(departement(&ne_a("Gers, Belgique")), None);
+    }
+
+    #[test]
+    fn lieu_vide_et_lieu_de_deces() {
+        assert_eq!(departement(&ne_a("")), None);
+        assert_eq!(departement(&ne_a(" , , ")), None);
+        let p = Personne { lieu_deces: "Colombes, Hauts-de-Seine, France".into(), ..Default::default() };
+        assert_eq!(departement(&p), Some(("92", "Hauts-de-Seine")));
+    }
+
+    #[test]
+    fn archives_du_departement() {
+        let (titre, url) = lien_archives_departement(&ne_a("Angoulême, Charente, France")).unwrap();
+        assert_eq!(titre, "Archives Charente (16) — registres en ligne");
+        assert_eq!(url, "https://lasource.archives.lacharente.fr");
+        let (titre, url) = lien_archives_departement(&ne_a("Angers, Maine-et-Loire, France")).unwrap();
+        assert_eq!(titre, "FranceArchives — Maine-et-Loire (49)");
+        assert!(url.starts_with("https://francearchives.gouv.fr/fr/search?q=Maine-et-Loire"));
+        assert_eq!(lien_archives_departement(&ne_a("Vienne, Autriche")), None);
+    }
+
+    #[test]
+    fn anom_selon_le_lieu() {
+        let anom = |lieu: &str| liens(&ne_a(lieu)).iter().any(|(t, _)| t.starts_with("ANOM"));
+        assert!(!anom("Angoulême, Charente, France"));
+        assert!(!anom("Agen"));
+        assert!(!anom(""));
+        assert!(anom("Dakar, Sénégal"));
+        assert!(anom("Saint-Denis, La Réunion, France"));
+        let p = Personne { lieu_naissance: "Cognac, Charente, France".into(), lieu_deces: "Alger, Algérie".into(), ..Default::default() };
+        assert!(concerne_anom(&p));
     }
 
     #[test]
