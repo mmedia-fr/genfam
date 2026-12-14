@@ -674,6 +674,39 @@ const REGIONS: &[&str] = &[
     "Poitou-Charentes", "Rhône-Alpes",
 ];
 
+/// Autres noms d'un département actuel (code → nom) : noms d'époque des départements
+/// renommés sans changer de territoire, que portent les actes anciens (« Saintes,
+/// Charente-Inférieure »), et variantes usuelles des noms d'outre-mer.
+const AUTRES_NOMS: &[(&str, &str)] = &[
+    ("04", "Basses-Alpes"),
+    ("17", "Charente-Inférieure"),
+    ("22", "Côtes-du-Nord"),
+    ("44", "Loire-Inférieure"),
+    ("64", "Basses-Pyrénées"),
+    ("76", "Seine-Inférieure"),
+    ("973", "Guyane française"),
+    ("974", "Réunion"),
+    ("974", "Île de la Réunion"),
+];
+
+/// Départements disparus, partagés entre plusieurs départements actuels : le lieu est
+/// en France, mais aucun département actuel ne peut lui être attribué à coup sûr.
+const DEPARTEMENTS_DISPARUS: &[&str] = &["Seine", "Seine-et-Oise", "Meurthe", "Rhône-et-Loire"];
+
+/// Anciennes provinces : un lieu d'avant 1790 s'arrête souvent à la province (« Niort,
+/// Poitou »). Celles dont le nom est aussi celui d'une région figurent dans `REGIONS`.
+const PROVINCES: &[&str] = &[
+    "Agenais", "Angoumois", "Anjou", "Artois", "Aunis", "Béarn", "Berry", "Bigorre",
+    "Bourbonnais", "Champagne", "Comminges", "Dauphiné", "Forez", "Gascogne", "Gévaudan",
+    "Guyenne", "Languedoc", "Lyonnais", "Maine", "Marche", "Nivernais", "Orléanais",
+    "Périgord", "Poitou", "Provence", "Quercy", "Rouergue", "Roussillon", "Saintonge",
+    "Touraine", "Velay", "Vivarais",
+];
+
+/// Façons de nommer la France en dernier champ d'un lieu.
+const NOMS_DE_LA_FRANCE: &[&str] =
+    &["France", "France métropolitaine", "République française", "Royaume de France", "Empire français"];
+
 /// Portails d'archives départementales en ligne VÉRIFIÉS (code → URL de base).
 /// Mode guidé : on ouvre le portail, la recherche se fait sur place.
 /// Les départements absents d'ici basculent automatiquement sur FranceArchives.
@@ -687,27 +720,45 @@ const PORTAILS_AD: &[(&str, &str)] = &[
     ("80", "https://archives.somme.fr"),
 ];
 
-/// Département dont le nom est exactement ce champ de lieu. La comparaison passe par
-/// `normaliser`, donc « Charente » et « Charente-Maritime » ne se confondent pas.
+/// Département dont ce champ de lieu est le code (« 16 », « 2A »), le nom, ou l'un des
+/// autres noms (`AUTRES_NOMS`, rendu sous le nom actuel). La comparaison des noms passe
+/// par `normaliser`, donc « Charente » et « Charente-Maritime » ne se confondent pas.
 fn departement_nomme(champ: &str) -> Option<(&'static str, &'static str)> {
+    let brut = champ.trim();
+    if let Some(&(code, nom)) = DEPARTEMENTS.iter().find(|(code, _)| code.eq_ignore_ascii_case(brut)) {
+        return Some((code, nom));
+    }
     let c = normaliser(champ);
     if c.is_empty() {
         return None;
     }
-    DEPARTEMENTS.iter().find(|(_, nom)| normaliser(nom) == c).map(|&(code, nom)| (code, nom))
+    if let Some(&(code, nom)) = DEPARTEMENTS.iter().find(|(_, nom)| normaliser(nom) == c) {
+        return Some((code, nom));
+    }
+    let &(code, _) = AUTRES_NOMS.iter().find(|(_, nom)| normaliser(nom) == c)?;
+    DEPARTEMENTS.iter().find(|(c, _)| *c == code).map(|&(code, nom)| (code, nom))
 }
 
-/// Vrai si le lieu se termine par un pays autre que la France : son dernier champ n'est
-/// ni « France », ni un département, ni une région française (« Vienne, Autriche »).
-/// Un lieu d'un seul champ ne dit rien du pays.
+/// Vrai si ce champ de lieu désigne la France ou une de ses divisions : département
+/// (actuel, ancien nom ou code), département disparu, région, province.
+fn champ_francais(champ: &str) -> bool {
+    let n = normaliser(champ);
+    departement_nomme(champ).is_some()
+        || [NOMS_DE_LA_FRANCE, DEPARTEMENTS_DISPARUS, REGIONS, PROVINCES]
+            .iter()
+            .any(|liste| liste.iter().any(|x| normaliser(x) == n))
+}
+
+/// Vrai si le lieu se termine par un pays autre que la France : son dernier champ ne
+/// désigne ni la France ni une de ses divisions (`champ_francais`), comme dans « Vienne,
+/// Autriche ». Un lieu d'un seul champ ne dit rien du pays.
 fn hors_de_france(lieu: &str) -> bool {
     let champs: Vec<&str> = lieu.split(',').map(str::trim).collect();
     if champs.len() < 2 {
         return false;
     }
     let Some(pays) = champs[1..].iter().rev().find(|c| !c.is_empty()) else { return false };
-    let n = normaliser(pays);
-    !(n == "FRANCE" || departement_nomme(pays).is_some() || REGIONS.iter().any(|r| normaliser(r) == n))
+    !champ_francais(pays)
 }
 
 /// Département d'un lieu GEDCOM (« Commune, Département, Région, Pays »). Le premier
@@ -1081,6 +1132,43 @@ mod tests {
     }
 
     #[test]
+    fn table_des_autres_noms() {
+        for (code, nom) in AUTRES_NOMS {
+            assert!(DEPARTEMENTS.iter().any(|(c, _)| c == code), "{nom} : code {code} absent");
+        }
+    }
+
+    #[test]
+    fn anciens_noms_de_departement() {
+        assert_eq!(departement(&ne_a("Saintes, Charente-Inférieure")), Some(("17", "Charente-Maritime")));
+        assert_eq!(departement(&ne_a("Pau, Basses-Pyrénées, France")), Some(("64", "Pyrénées-Atlantiques")));
+        assert_eq!(departement(&ne_a("Saint-Brieuc, Côtes-du-Nord")), Some(("22", "Côtes-d'Armor")));
+        assert_eq!(departement(&ne_a("Nantes, Loire-Inférieure")), Some(("44", "Loire-Atlantique")));
+        assert_eq!(departement(&ne_a("Rouen, Seine-Inférieure, Normandie")), Some(("76", "Seine-Maritime")));
+        assert_eq!(departement(&ne_a("Digne, Basses-Alpes")), Some(("04", "Alpes-de-Haute-Provence")));
+        assert_eq!(departement(&ne_a("Saint-Denis, Réunion, France")), Some(("974", "La Réunion")));
+    }
+
+    #[test]
+    fn departements_disparus_provinces_et_codes() {
+        // En France, sans département actuel certain : ni département, ni ANOM.
+        assert_eq!(departement(&ne_a("Neuilly-sur-Seine, Seine")), None);
+        assert_eq!(departement(&ne_a("Versailles, Seine-et-Oise")), None);
+        assert!(!hors_de_france("Versailles, Seine-et-Oise"));
+        assert!(!hors_de_france("Niort, Poitou"));
+        assert!(!hors_de_france("Agen, Agenais, Guyenne"));
+        // Code du département en guise de nom.
+        assert_eq!(departement(&ne_a("Angoulême, 16")), Some(("16", "Charente")));
+        assert_eq!(departement(&ne_a("Ajaccio, 2a, France")), Some(("2A", "Corse-du-Sud")));
+        // Autres façons de nommer la France.
+        assert_eq!(departement(&ne_a("Lyon, Rhône, France métropolitaine")), Some(("69", "Rhône")));
+        assert!(!hors_de_france("Lyon, Rhône, France métropolitaine"));
+        // L'étranger reste l'étranger.
+        assert!(hors_de_france("Berlin, 10115, Allemagne"));
+        assert!(hors_de_france("Vienne, Autriche"));
+    }
+
+    #[test]
     fn anom_selon_le_lieu() {
         let anom = |lieu: &str| liens(&ne_a(lieu)).iter().any(|(t, _)| t.starts_with("ANOM"));
         assert!(!anom("Angoulême, Charente, France"));
@@ -1088,6 +1176,14 @@ mod tests {
         assert!(!anom(""));
         assert!(anom("Dakar, Sénégal"));
         assert!(anom("Saint-Denis, La Réunion, France"));
+        assert!(anom("Saint-Denis, Réunion"));
+        assert!(!anom("Saintes, Charente-Inférieure"));
+        assert!(!anom("Neuilly-sur-Seine, Seine"));
+        assert!(!anom("Versailles, Seine-et-Oise"));
+        assert!(!anom("Pau, Basses-Pyrénées"));
+        assert!(!anom("Niort, Poitou"));
+        assert!(!anom("Angoulême, 16"));
+        assert!(!anom("Lyon, Rhône, France métropolitaine"));
         let p = Personne { lieu_naissance: "Cognac, Charente, France".into(), lieu_deces: "Alger, Algérie".into(), ..Default::default() };
         assert!(concerne_anom(&p));
     }
